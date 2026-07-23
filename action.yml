@@ -1,0 +1,97 @@
+name: "Publish to CF Maven"
+description: "Upload a build artifact to a cf-maven Maven repository over HTTPS PUT."
+author: "cf-maven"
+branding:
+  icon: "upload-cloud"
+  color: "purple"
+
+inputs:
+  file:
+    description: "Path to the local file to publish (e.g. build/libs/mymod-1.0.0.jar)"
+    required: true
+  target:
+    description: "Destination path within the repo, Maven-layout style (e.g. com/example/mymod/1.0.0/mymod-1.0.0.jar)"
+    required: true
+  repo-url:
+    description: "Base URL of the maven repository"
+    required: false
+    default: "https://your-instance.workers.dev"
+  api-key:
+    description: "API key for authenticated PUT (pass as a secret)"
+    required: true
+  checksums:
+    description: "Comma-separated additional checksums to upload client-side (md5,sha1,sha256,sha512). Server auto-generates SHA-1/256/512; set to 'md5' to fill the gap."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate input
+      shell: bash
+      run: |
+        if [ ! -f "${{ inputs.file }}" ]; then
+          echo "::error::File not found: ${{ inputs.file }}"
+          exit 1
+        fi
+
+    - name: Publish file
+      shell: bash
+      env:
+        REPO_URL: ${{ inputs.repo-url }}
+        TARGET: ${{ inputs.target }}
+        FILE: ${{ inputs.file }}
+        API_KEY: ${{ inputs.api-key }}
+        CHECKSUMS: ${{ inputs.checksums }}
+      run: |
+        set -euo pipefail
+
+        upload() {
+          local src="$1" dest="$2"
+          echo "Publishing ${src} -> ${REPO_URL%/}/${dest}"
+          local status
+          status=$(curl -sS -o /tmp/maven-upload-resp -w "%{http_code}" \
+            -X PUT \
+            -H "Authorization: Bearer ${API_KEY}" \
+            --data-binary "@${src}" \
+            "${REPO_URL%/}/${dest}")
+          if [ "$status" -ge 300 ]; then
+            echo "::error::Upload of ${dest} failed with HTTP ${status}"
+            cat /tmp/maven-upload-resp
+            exit 1
+          fi
+          cat /tmp/maven-upload-resp
+        }
+
+        upload "$FILE" "$TARGET"
+
+        if [ -n "$CHECKSUMS" ]; then
+          IFS=',' read -ra ALGOS <<< "$CHECKSUMS"
+          for algo in "${ALGOS[@]}"; do
+            algo_trimmed=$(echo "$algo" | xargs)
+            case "$algo_trimmed" in
+              sha1)
+                sha1sum "$FILE" 2>/dev/null | awk '{print $1}' || shasum -a 1 "$FILE" 2>/dev/null | awk '{print $1}' > /tmp/cs.sha1
+                upload /tmp/cs.sha1 "${TARGET}.sha1"
+                ;;
+              sha256)
+                sha256sum "$FILE" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$FILE" 2>/dev/null | awk '{print $1}' > /tmp/cs.sha256
+                upload /tmp/cs.sha256 "${TARGET}.sha256"
+                ;;
+              sha512)
+                sha512sum "$FILE" 2>/dev/null | awk '{print $1}' || shasum -a 512 "$FILE" 2>/dev/null | awk '{print $1}' > /tmp/cs.sha512
+                upload /tmp/cs.sha512 "${TARGET}.sha512"
+                ;;
+              md5)
+                md5sum "$FILE" 2>/dev/null | awk '{print $1}' || md5 -q "$FILE" 2>/dev/null > /tmp/cs.md5
+                upload /tmp/cs.md5 "${TARGET}.md5"
+                ;;
+              "") ;;
+              *)
+                echo "::warning::Unknown checksum algorithm '${algo_trimmed}', skipping"
+                ;;
+            esac
+          done
+        fi
+
+        echo "::notice::Published ${TARGET}. Server-generated SHA-1/256/512 checksums are also stored."
